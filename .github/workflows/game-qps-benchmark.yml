@@ -1,4 +1,4 @@
-name: GameServer move request throughput
+name: GameServer mixed gameplay throughput
 
 on:
   push:
@@ -18,52 +18,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake g++ libboost-system-dev libspdlog-dev protobuf-compiler libprotobuf-dev
-      - name: Add a counter for completed moves in the runner checkout
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          def replace_once(path, old, new):
-              source = path.read_text()
-              if source.count(old) != 1:
-                  raise RuntimeError(f'Expected one match in {path}: {old!r}')
-              path.write_text(source.replace(old, new, 1))
-
-          room = Path('GameServer/include/DungeonRoom.h')
-          source = room.read_text()
-          start = source.index('    void ApplyMove(')
-          # The beginning and end delimit the move method and verify its final operation.
-          end = source.index('\n    }', start)
-          method = source[start:end]
-          assert method.rstrip().endswith('dirty_.insert(u.id);\n        }')
-          source = (source[:end]
-                    + '\n        metrics::applied_moves_total.fetch_add(1, std::memory_order_relaxed);'
-                    + source[end:])
-          assert source.startswith('#pragma once')
-          room.write_text(source.replace('#pragma once', '#pragma once\n#include "Metrics.h"', 1))
-
-          metrics = Path('GameServer/include/Metrics.h')
-          replace_once(
-              metrics, 'namespace metrics {',
-              'namespace metrics {\ninline std::atomic<std::uint64_t> applied_moves_total{0};',
-          )
-          replace_once(
-              metrics, '    std::string out;',
-              '    std::string out = "gameserver_applied_moves_total " + '
-              'std::to_string(applied_moves_total.load(std::memory_order_relaxed)) + "\\n";',
-          )
-          PY
+      - name: Add per-command counters in the runner checkout
+        run: python3 tools/enable_mixed_qps_metrics.py
       - name: Build the server, gateway and load generator
         run: |
           cmake --preset linux-release
           cmake --build --preset linux-release --target GameServer GateServer e2e_loadtest --parallel 2
-      - name: Measure three move rates through the gateway
+      - name: Measure mixed gameplay commands through the gateway
         run: |
           ulimit -n 4096
           python3 - <<'PY'
           import json
           import os
           import platform
+          import re
           import subprocess
           import time
           from pathlib import Path
@@ -104,11 +72,15 @@ jobs:
           results_dir.mkdir()
           binary = Path('build/linux-release').resolve()
           clients = 1000
+          rooms = clients // 2
+          commands = ('move', 'stop', 'harvest', 'attack')
           environment = {
               'platform': platform.platform(),
               'logical_cpus': os.cpu_count(),
               'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
               'clients_per_case': clients,
+              'rooms_per_case': rooms,
+              'workload': commands,
           }
           with (results_dir / 'machine.txt').open('w') as log:
               subprocess.run(['lscpu'], stdout=log, check=True)
@@ -120,7 +92,7 @@ jobs:
               try:
                   with (case / 'game.log').open('w') as log:
                       processes.append(subprocess.Popen([binary / 'GameServer'], stdout=log, stderr=subprocess.STDOUT))
-                  wait_until(lambda: sample()[1]['gameserver_applied_moves_total'] == 0, 8)
+                  wait_until(lambda: sample()[1]['gameserver_bench_move'] == 0, 8)
                   with (case / 'gate.log').open('w') as log:
                       processes.append(subprocess.Popen([binary / 'GateServer'], stdout=log, stderr=subprocess.STDOUT))
                   wait_until(lambda: 'GateServer listening' in (case / 'gate.log').read_text(), 8)
@@ -130,7 +102,7 @@ jobs:
                            '48', str(interval_ms), '2'], stdout=log, stderr=subprocess.STDOUT,
                       )
                       processes.append(client)
-                  wait_until(lambda: sample()[1]['gameserver_rooms'] == clients, 20)
+                  wait_until(lambda: sample()[1]['gameserver_rooms'] == rooms, 20)
                   time.sleep(4)
                   records = [sample()]
                   for _ in range(20):
@@ -140,25 +112,38 @@ jobs:
                       records.append(sample())
                   first_time, first = records[0]
                   last_time, last = records[-1]
-                  deltas = last['gameserver_applied_moves_total'] - first['gameserver_applied_moves_total']
+                  counts = {kind: last[f'gameserver_bench_{kind}'] - first[f'gameserver_bench_{kind}'] for kind in commands}
+                  window = last_time - first_time
                   result = {
-                      'move_period_ms': interval_ms,
-                      'window_s': last_time - first_time,
-                      'applied_move_count': deltas,
-                      'applied_move_qps': deltas / (last_time - first_time),
+                      'command_period_ms': interval_ms,
+                      'window_s': window,
+                      'applied_counts': counts,
+                      'applied_qps': sum(counts.values()) / window,
+                      'applied_qps_by_type': {kind: count / window for kind, count in counts.items()},
+                      'damage_events': last['gameserver_bench_damage'] - first['gameserver_bench_damage'],
                       'min_active_rooms': min(m['gameserver_rooms'] for _, m in records),
+                      'min_active_units': min(m['gameserver_units'] for _, m in records),
                       'send_queue_drops': last['gameserver_send_drops_total'] - first['gameserver_send_drops_total'],
                       'max_tick_work_p99_ms': max(m['gameserver_tick_duration_us{quantile="0.99"}'] for _, m in records) / 1000,
                   }
                   (case / 'samples.json').write_text(json.dumps(records, indent=2))
                   (case / 'result.json').write_text(json.dumps(result, indent=2))
-                  print(json.dumps(result), flush=True)
-                  summary.append(result)
-                  if result['min_active_rooms'] != clients or deltas <= 0:
-                      raise RuntimeError('The planned load was not maintained')
                   client.wait(timeout=26)
                   if client.returncode != 0:
                       raise RuntimeError(f'Load generator failed: {client.returncode}')
+                  client_summary = (case / 'client.log').read_text()
+                  tick = re.search(r'effective tick rate:\s*([0-9.]+) Hz', client_summary)
+                  playing = re.search(r'playing\s*:\s*(\d+)', client_summary)
+                  if not tick or not playing:
+                      raise RuntimeError('Missing load generator results')
+                  result['client_tick_hz'] = float(tick.group(1))
+                  result['playing_clients'] = int(playing.group(1))
+                  (case / 'result.json').write_text(json.dumps(result, indent=2))
+                  print(json.dumps(result), flush=True)
+                  summary.append(result)
+                  if (result['min_active_rooms'] != rooms or result['playing_clients'] != clients
+                      or min(counts.values()) <= 0 or result['damage_events'] <= 0):
+                      raise RuntimeError('Rooms or command/attack coverage did not match the plan')
               finally:
                   for process in reversed(processes):
                       terminate(process)
@@ -170,5 +155,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: game-applied-move-throughput
-          path: qps-result/
+          name: game-applied-mixed-throughput
+          path: |
+            qps-result/**/*.json
+            qps-result/machine.txt
+            qps-result/**/client.log
