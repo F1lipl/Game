@@ -1,0 +1,174 @@
+name: GameServer move request throughput
+
+on:
+  push:
+    branches: ['benchmark/game-qps']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libboost-system-dev libspdlog-dev protobuf-compiler libprotobuf-dev
+      - name: Add a counter for completed moves in the runner checkout
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(path, old, new):
+              source = path.read_text()
+              if source.count(old) != 1:
+                  raise RuntimeError(f'Expected one match in {path}: {old!r}')
+              path.write_text(source.replace(old, new, 1))
+
+          room = Path('GameServer/include/DungeonRoom.h')
+          source = room.read_text()
+          start = source.index('    void ApplyMove(')
+          # The beginning and end delimit the move method and verify its final operation.
+          end = source.index('\n    }', start)
+          method = source[start:end]
+          assert method.rstrip().endswith('dirty_.insert(u.id);\n        }')
+          source = (source[:end]
+                    + '\n        metrics::applied_moves_total.fetch_add(1, std::memory_order_relaxed);'
+                    + source[end:])
+          assert source.startswith('#pragma once')
+          room.write_text(source.replace('#pragma once', '#pragma once\n#include "Metrics.h"', 1))
+
+          metrics = Path('GameServer/include/Metrics.h')
+          replace_once(
+              metrics, 'namespace metrics {',
+              'namespace metrics {\ninline std::atomic<std::uint64_t> applied_moves_total{0};',
+          )
+          replace_once(
+              metrics, '    std::string out;',
+              '    std::string out = "gameserver_applied_moves_total " + '
+              'std::to_string(applied_moves_total.load(std::memory_order_relaxed)) + "\\n";',
+          )
+          PY
+      - name: Build the server, gateway and load generator
+        run: |
+          cmake --preset linux-release
+          cmake --build --preset linux-release --target GameServer GateServer e2e_loadtest --parallel 2
+      - name: Measure three move rates through the gateway
+        run: |
+          ulimit -n 4096
+          python3 - <<'PY'
+          import json
+          import os
+          import platform
+          import subprocess
+          import time
+          from pathlib import Path
+          from urllib.request import urlopen
+
+          def sample():
+              before = time.monotonic()
+              with urlopen('http://127.0.0.1:9100/metrics', timeout=2) as response:
+                  lines = response.read().decode().splitlines()
+              metrics = {}
+              for line in lines:
+                  if line and not line.startswith('#'):
+                      name, value = line.split()
+                      metrics[name] = int(value)
+              return (before + time.monotonic()) / 2, metrics
+
+          def wait_until(predicate, timeout):
+              deadline = time.monotonic() + timeout
+              while time.monotonic() < deadline:
+                  try:
+                      if predicate():
+                          return
+                  except OSError:
+                      pass
+                  time.sleep(0.25)
+              raise RuntimeError('Timed out waiting for game rooms or metrics')
+
+          def terminate(process):
+              if process.poll() is None:
+                  process.terminate()
+                  try:
+                      process.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      process.kill()
+                      process.wait()
+
+          results_dir = Path('qps-result')
+          results_dir.mkdir()
+          binary = Path('build/linux-release').resolve()
+          clients = 1000
+          environment = {
+              'platform': platform.platform(),
+              'logical_cpus': os.cpu_count(),
+              'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'clients_per_case': clients,
+          }
+          with (results_dir / 'machine.txt').open('w') as log:
+              subprocess.run(['lscpu'], stdout=log, check=True)
+          summary = []
+          for interval_ms in (100, 50, 25):
+              processes = []
+              case = results_dir / f'{interval_ms}ms'
+              case.mkdir()
+              try:
+                  with (case / 'game.log').open('w') as log:
+                      processes.append(subprocess.Popen([binary / 'GameServer'], stdout=log, stderr=subprocess.STDOUT))
+                  wait_until(lambda: sample()[1]['gameserver_applied_moves_total'] == 0, 8)
+                  with (case / 'gate.log').open('w') as log:
+                      processes.append(subprocess.Popen([binary / 'GateServer'], stdout=log, stderr=subprocess.STDOUT))
+                  wait_until(lambda: 'GateServer listening' in (case / 'gate.log').read_text(), 8)
+                  with (case / 'client.log').open('w') as log:
+                      client = subprocess.Popen(
+                          [binary / 'e2e_loadtest', '127.0.0.1', '8888', str(clients),
+                           '48', str(interval_ms), '2'], stdout=log, stderr=subprocess.STDOUT,
+                      )
+                      processes.append(client)
+                  wait_until(lambda: sample()[1]['gameserver_rooms'] == clients, 20)
+                  time.sleep(4)
+                  records = [sample()]
+                  for _ in range(20):
+                      time.sleep(1)
+                      if client.poll() is not None:
+                          raise RuntimeError('Client exited during the measurement window')
+                      records.append(sample())
+                  first_time, first = records[0]
+                  last_time, last = records[-1]
+                  deltas = last['gameserver_applied_moves_total'] - first['gameserver_applied_moves_total']
+                  result = {
+                      'move_period_ms': interval_ms,
+                      'window_s': last_time - first_time,
+                      'applied_move_count': deltas,
+                      'applied_move_qps': deltas / (last_time - first_time),
+                      'min_active_rooms': min(m['gameserver_rooms'] for _, m in records),
+                      'send_queue_drops': last['gameserver_send_drops_total'] - first['gameserver_send_drops_total'],
+                      'max_tick_work_p99_ms': max(m['gameserver_tick_duration_us{quantile="0.99"}'] for _, m in records) / 1000,
+                  }
+                  (case / 'samples.json').write_text(json.dumps(records, indent=2))
+                  (case / 'result.json').write_text(json.dumps(result, indent=2))
+                  print(json.dumps(result), flush=True)
+                  summary.append(result)
+                  if result['min_active_rooms'] != clients or deltas <= 0:
+                      raise RuntimeError('The planned load was not maintained')
+                  client.wait(timeout=26)
+                  if client.returncode != 0:
+                      raise RuntimeError(f'Load generator failed: {client.returncode}')
+              finally:
+                  for process in reversed(processes):
+                      terminate(process)
+          (results_dir / 'summary.json').write_text(json.dumps({
+              'environment': environment, 'runs': summary,
+          }, indent=2))
+          PY
+      - name: Save benchmark data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-applied-move-throughput
+          path: qps-result/
